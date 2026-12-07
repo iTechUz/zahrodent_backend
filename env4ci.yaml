@@ -38,6 +38,7 @@ rules:
   - { pattern: "TELEGRAM_STATUS_CHAT_ID", type: variable }
   - { pattern: "TELEGRAM_BOOKINGS_TOPIC_ID", type: variable }
   - { pattern: "TELEGRAM_LEADS_TOPIC_ID", type: variable }
+  - { pattern: "TELEGRAM_STATUS_TOPIC_ID", type: variable }
   - { pattern: "TELEGRAM_BOT_USERNAME", type: variable }
   - { pattern: "CDN_ENDPOINT", type: variable }
   - { pattern: "CDN_BUCKET", type: variable }
