@@ -1,4 +1,8 @@
-import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import { DOCTOR_PROFILE_MISSING_MESSAGE } from '../common/auth/doctor-scope';
 import { PatientsService } from './patients.service';
 import { PatientsRepository } from './patients.repository';
@@ -20,6 +24,8 @@ describe('PatientsService', () => {
       | 'createComment'
       | 'findCommentsByPatientId'
       | 'findDebtors'
+      | 'findActiveIdsByMobile'
+      | 'findActiveIdsByPhoneDigits'
     >
   >;
 
@@ -78,19 +84,21 @@ describe('PatientsService', () => {
       createComment: jest.fn(),
       findCommentsByPatientId: jest.fn(),
       findDebtors: jest.fn().mockResolvedValue([]),
+      findActiveIdsByMobile: jest.fn().mockResolvedValue([]),
+      findActiveIdsByPhoneDigits: jest.fn().mockResolvedValue([]),
     };
     service = new PatientsService(repo as unknown as PatientsRepository);
   });
 
   describe('findAll', () => {
     const where = () => repo.findAll.mock.calls[0][0] as any;
-    const search = (q: string) => ({
+    const tokenMatch = (q: string) => ({
       OR: [
         { firstName: { contains: q, mode: 'insensitive' } },
         { lastName: { contains: q, mode: 'insensitive' } },
-        { phone: { contains: q, mode: 'insensitive' } },
       ],
     });
+    const search = (...tokens: string[]) => ({ AND: tokens.map(tokenMatch) });
 
     it('default pagination va bo‘sh where', async () => {
       await service.findAll({}, admin);
@@ -144,9 +152,34 @@ describe('PatientsService', () => {
       });
     });
 
-    it('search — ism/familiya/telefon bo‘yicha OR (trim)', async () => {
+    it('search — ism/familiya bo‘yicha (trim)', async () => {
       await service.findAll({ search: ' ali ' }, admin);
       expect(where()).toEqual({ AND: [ND, search('ali')] });
+      expect(repo.findActiveIdsByPhoneDigits).not.toHaveBeenCalled();
+    });
+
+    it('search — so‘zlarga bo‘linadi, har bir so‘z ism yoki familiyada (AND)', async () => {
+      await service.findAll({ search: 'ali   valiyev' }, admin);
+      expect(where()).toEqual({ AND: [ND, search('ali', 'valiyev')] });
+    });
+
+    it('search — telefon raqami raqamlar bo‘yicha qidiriladi', async () => {
+      repo.findActiveIdsByPhoneDigits.mockResolvedValue([{ id: 'p7' }]);
+      await service.findAll({ search: '+998 90 123' }, admin);
+      expect(repo.findActiveIdsByPhoneDigits).toHaveBeenCalledWith('99890123');
+      expect(where().AND[1]).toEqual({
+        OR: [search('+998', '90', '123'), { id: { in: ['p7'] } }],
+      });
+    });
+
+    it('search — raqam topilmasa faqat ism sharti', async () => {
+      await service.findAll({ search: '90123' }, admin);
+      expect(where().AND[1]).toEqual(search('90123'));
+    });
+
+    it('search — 3 tadan kam raqam telefon qidiruvini ishga tushirmaydi', async () => {
+      await service.findAll({ search: '90' }, admin);
+      expect(repo.findActiveIdsByPhoneDigits).not.toHaveBeenCalled();
     });
 
     it('bo‘sh joyli search e’tiborsiz', async () => {
@@ -157,6 +190,22 @@ describe('PatientsService', () => {
     it('doctorId — biriktirilgan shifokor bo‘yicha', async () => {
       await service.findAll({ doctorId: 'd9' }, admin);
       expect(where()).toEqual({ AND: [ND, { assignedDoctorId: 'd9' }] });
+    });
+
+    it('relatedDoctorId — biriktirilgan, qabulga yozilgan yoki tashrif qilgan bemorlar', async () => {
+      await service.findAll({ relatedDoctorId: 'd9' }, admin);
+      expect(where()).toEqual({
+        AND: [
+          ND,
+          {
+            OR: [
+              { assignedDoctorId: 'd9' },
+              { bookings: { some: { doctorId: 'd9' } } },
+              { visits: { some: { doctorId: 'd9' } } },
+            ],
+          },
+        ],
+      });
     });
 
     it('doctor — faqat o‘z bemorlari (biriktirilgan, booking yoki visit)', async () => {
@@ -368,12 +417,26 @@ describe('PatientsService', () => {
       await service.create(dto);
       expect(repo.create).toHaveBeenCalledWith({
         ...dto,
+        age: 30,
+        birthYear: expect.any(Number),
         notes: '',
         assignedDoctor: undefined,
         avatar: undefined,
         toothChart: undefined,
         createdAt: expect.any(Date),
       });
+    });
+
+    it('age/birthYear siz → 400, ageUnknown bilan → age 0, birthYear null', async () => {
+      const noAge = { ...dto, age: undefined };
+      await expect(service.create(noAge)).rejects.toBeInstanceOf(
+        BadRequestException,
+      );
+      repo.create.mockResolvedValue(row() as any);
+      await service.create({ ...noAge, ageUnknown: true });
+      expect(repo.create).toHaveBeenCalledWith(
+        expect.objectContaining({ age: 0, birthYear: null }),
+      );
     });
 
     it('createdAt — Toshkent kuni (DB server TZ emas)', async () => {

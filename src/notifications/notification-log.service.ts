@@ -8,6 +8,14 @@ import {
 import { NotificationLog, Prisma } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
 import { TelegramBotRegistry } from '../telegram/telegram-bot.registry';
+import { oneLine } from '../common/utils/text.util';
+import {
+  bookingsTopicId,
+  leadsChatId,
+  leadsTopicId,
+  statusTopicId,
+  statusChatId,
+} from '../telegram/dev-defaults';
 
 export type NotificationLogStatus = 'pending' | 'sent' | 'failed';
 
@@ -25,6 +33,9 @@ const CLAIM_MS = 2 * 60_000;
 const POLL_MS = 30_000;
 const BATCH = 20;
 const ERROR_MAX = 300;
+/** Telegram rejects messages over 4096 characters. */
+export const TELEGRAM_TEXT_MAX = 4096;
+export const DELIVERY_ALERT_KIND = 'delivery_alert';
 
 export type EnqueueInput = {
   kind: string;
@@ -62,14 +73,19 @@ export class NotificationLogService implements OnModuleInit, OnModuleDestroy {
     if (this.timer) clearInterval(this.timer);
   }
 
-  /** Stores the message and tries to send it right away. */
+  /**
+   * Stores the message and tries to send it right away. The row is created
+   * already claimed (next attempt in CLAIM_MS), so the poller can't pick it up
+   * and send it a second time while this call is still talking to Telegram.
+   */
   async enqueue(input: EnqueueInput): Promise<NotificationLog | null> {
     try {
       const row = await this.prisma.notificationLog.create({
         data: {
           kind: input.kind,
           chatId: input.chatId,
-          text: input.text,
+          text: clampText(input.text),
+          nextAttemptAt: new Date(Date.now() + CLAIM_MS),
           replyMarkup: input.replyMarkup,
           leadId: input.leadId,
           patientId: input.patientId,
@@ -109,22 +125,33 @@ export class NotificationLogService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async attempt(row: NotificationLog): Promise<NotificationLog> {
-    const topic = leadTopicFor(row);
-    const markup = row.replyMarkup
-      ? { reply_markup: row.replyMarkup as Record<string, unknown> }
-      : undefined;
-    const extra = topic ? { ...markup, message_thread_id: topic } : markup;
+    const topic = bookingTopicFor(row);
+    const extra: Record<string, unknown> | undefined =
+      row.replyMarkup || topic
+        ? {
+            ...(row.replyMarkup
+              ? { reply_markup: row.replyMarkup as Record<string, unknown> }
+              : {}),
+            ...(topic ? { message_thread_id: topic } : {}),
+          }
+        : undefined;
     let res = await this.telegram.sendMessage(row.chatId, row.text, extra);
     if (
       'error' in res &&
       topic &&
       /message thread not found/i.test(res.error)
     ) {
-      // The topic was deleted/renamed — never lose the lead, fall back to General.
+      // The topic was deleted/renamed — never lose the message, fall back to General.
       this.logger.warn(
-        `Topic ${topic} topilmadi — lid General chatga yuborildi`,
+        `Topic ${topic} topilmadi — xabar (${row.kind}) General chatga yuborildi`,
       );
-      res = await this.telegram.sendMessage(row.chatId, row.text, markup);
+      res = await this.telegram.sendMessage(
+        row.chatId,
+        row.text,
+        row.replyMarkup
+          ? { reply_markup: row.replyMarkup as Record<string, unknown> }
+          : undefined,
+      );
     }
     const attempts = row.attempts + 1;
     if (!('error' in res)) {
@@ -138,6 +165,7 @@ export class NotificationLogService implements OnModuleInit, OnModuleDestroy {
     this.logger.warn(
       `Telegram yuborilmadi (${row.kind}, urinish ${attempts}): ${res.error.slice(0, 120)}`,
     );
+    if (giveUp) await this.onGaveUp(row, res.error);
     return this.prisma.notificationLog.update({
       where: { id: row.id },
       data: {
@@ -149,16 +177,65 @@ export class NotificationLogService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  /** Admin: put a failed row back in the queue. */
+  /**
+   * A message is given up on: stop messaging a chat that is dead (blocked the
+   * bot / chat gone) and tell the staff group so someone calls the patient.
+   * Never throws.
+   */
+  private async onGaveUp(row: NotificationLog, error: string) {
+    try {
+      if (row.patientId && isDeadChatError(error)) {
+        const r = await this.prisma.patient.updateMany({
+          where: { id: row.patientId, telegramChatId: row.chatId },
+          data: { telegramChatId: null },
+        });
+        if (r.count) {
+          this.logger.warn(
+            `Bemor ${row.patientId}: Telegram chat yaroqsiz — bog'lanish olib tashlandi`,
+          );
+        }
+      }
+      const group = groupChatId();
+      if (!group || row.kind === DELIVERY_ALERT_KIND || row.chatId === group) {
+        return;
+      }
+      let who = '';
+      if (row.patientId) {
+        const p = await this.prisma.patient.findUnique({
+          where: { id: row.patientId },
+          select: { firstName: true, lastName: true, phone: true },
+        });
+        if (p) {
+          who = `\n👤 ${oneLine(`${p.firstName} ${p.lastName}`, 100)} ${oneLine(p.phone, 30)}`;
+        }
+      }
+      await this.enqueue({
+        kind: DELIVERY_ALERT_KIND,
+        chatId: group,
+        text: `⚠️ Telegram xabari yetkazilmadi (${row.kind})${who}\nSabab: ${oneLine(error, 150)}\nBemor bilan boshqa yo'l orqali bog'lanish kerak bo'lishi mumkin.`,
+        patientId: row.patientId ?? undefined,
+        leadId: row.leadId ?? undefined,
+      });
+    } catch (e) {
+      this.logger.warn(`Yetkazilmagan xabar ogohlantirishi: ${errMsg(e)}`);
+    }
+  }
+
+  /** Admin: put a failed row back in the queue (atomically claimed). */
   async retry(id: string) {
     const row = await this.prisma.notificationLog.findUnique({ where: { id } });
     if (!row) throw new NotFoundException('Log topilmadi');
-    if (row.status === 'sent') return row;
-    const updated = await this.prisma.notificationLog.update({
-      where: { id },
-      data: { status: 'pending', attempts: 0, nextAttemptAt: new Date() },
+    if (row.status !== 'failed') return row;
+    const claimed = await this.prisma.notificationLog.updateMany({
+      where: { id, status: 'failed' },
+      data: {
+        status: 'pending',
+        attempts: 0,
+        nextAttemptAt: new Date(Date.now() + CLAIM_MS),
+      },
     });
-    return this.attempt(updated);
+    if (claimed.count !== 1) return row;
+    return this.attempt({ ...row, status: 'pending', attempts: 0 });
   }
 
   async findAll(query: {
@@ -206,33 +283,44 @@ export function isPermanentTelegramError(error: string): boolean {
   return /^(400|403)\b/.test(error.trim());
 }
 
-/**
- * Forum topic for group messages: new leads → TELEGRAM_LEADS_TOPIC_ID (else TELEGRAM_BOOKINGS_TOPIC_ID);
- * booking status changes → TELEGRAM_STATUS_TOPIC_ID (else TELEGRAM_BOOKINGS_TOPIC_ID). General when unset/invalid.
- */
-export function leadTopicFor(row: {
+/** Telegram refuses to deliver to this chat for good (blocked / deleted). */
+export function isDeadChatError(error: string): boolean {
+  return /blocked by the user|user is deactivated|chat not found|bot was kicked|PEER_ID_INVALID/i.test(
+    error,
+  );
+}
+
+export function clampText(text: string): string {
+  return text.length > TELEGRAM_TEXT_MAX
+    ? `${text.slice(0, TELEGRAM_TEXT_MAX - 1)}…`
+    : text;
+}
+
+/** Group message kinds about bookings — they go to TELEGRAM_BOOKINGS_TOPIC_ID when it is set. */
+export const BOOKING_GROUP_KINDS: readonly string[] = [
+  'booking_status_group',
+  'booking_created_group',
+  'booking_rescheduled_group',
+  'booking_deleted_group',
+  'booking_reschedule_request',
+  'feedback_low_group',
+];
+
+/** Topic for a row: new leads go to the leads topic, booking messages to the bookings topic. */
+export function bookingTopicFor(row: {
   kind: string;
   chatId: string;
 }): number | undefined {
-  let raw: string | undefined;
-  if (row.kind === 'lead_group') {
-    if (row.chatId !== process.env.TELEGRAM_LEADS_CHAT_ID?.trim())
-      return undefined;
-    raw =
-      process.env.TELEGRAM_LEADS_TOPIC_ID?.trim() ||
-      process.env.TELEGRAM_BOOKINGS_TOPIC_ID?.trim();
-  } else if (row.kind === 'booking_status_group') {
-    const statusChat = (
-      process.env.TELEGRAM_STATUS_CHAT_ID || process.env.TELEGRAM_LEADS_CHAT_ID
-    )?.trim();
-    if (row.chatId !== statusChat) return undefined;
-    raw =
-      process.env.TELEGRAM_STATUS_TOPIC_ID?.trim() ||
-      process.env.TELEGRAM_BOOKINGS_TOPIC_ID?.trim();
-  } else return undefined;
-  if (!raw || !/^\d+$/.test(raw)) return undefined;
-  const id = Number(raw);
-  return id > 0 ? id : undefined;
+  if (row.kind === 'lead_group')
+    return row.chatId === leadsChatId() ? leadsTopicId() : undefined;
+  if (!BOOKING_GROUP_KINDS.includes(row.kind)) return undefined;
+  if (row.chatId !== statusChatId()) return undefined;
+  if (row.kind === 'booking_status_group') return statusTopicId();
+  return bookingsTopicId();
+}
+
+function groupChatId(): string | undefined {
+  return statusChatId();
 }
 
 function errMsg(e: unknown): string {

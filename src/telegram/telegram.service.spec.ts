@@ -8,8 +8,10 @@ type Handler = (ctx: any) => unknown;
 
 const handlers: {
   start?: Handler;
+  chatid?: Handler;
   on: Record<string, Handler>;
   action?: { re: RegExp; fn: Handler };
+  catch?: (err: unknown) => void;
 } = { on: {} };
 const launch = jest.fn();
 const stop = jest.fn();
@@ -21,6 +23,9 @@ jest.mock('telegraf', () => {
     constructor(token: string) {
       ctorArgs.push(token);
     }
+    command(_name: string, fn: Handler) {
+      handlers.chatid = fn;
+    }
     start(fn: Handler) {
       handlers.start = fn;
     }
@@ -29,6 +34,9 @@ jest.mock('telegraf', () => {
     }
     action(re: RegExp, fn: Handler) {
       handlers.action = { re, fn };
+    }
+    catch(fn: (err: unknown) => void) {
+      handlers.catch = fn;
     }
     launch() {
       return launch();
@@ -81,6 +89,7 @@ describe('TelegramService', () => {
 
   beforeEach(() => {
     handlers.start = undefined;
+    handlers.chatid = undefined;
     handlers.on = {};
     handlers.action = undefined;
     ctorArgs.length = 0;
@@ -188,6 +197,12 @@ describe('TelegramService', () => {
       expect(handlers.action?.re.test('service_braces')).toBe(true);
     });
 
+    it('/chatid — chat ID ni qaytaradi', () => {
+      const reply = jest.fn();
+      void handlers.chatid?.({ chat: { id: -1001234 }, reply });
+      expect(reply).toHaveBeenCalledWith('Chat ID: -1001234');
+    });
+
     it('ikkinchi onModuleInit — qayta launch qilinmaydi (dublikat poller yo‘q)', () => {
       service.onModuleInit();
       expect(launch).toHaveBeenCalledTimes(1);
@@ -233,12 +248,21 @@ describe('TelegramService', () => {
       );
     });
 
-    it('/start — salomlashadi va kontakt so‘raydi', () => {
-      const c = ctx();
-      handlers.start!(c);
+    it('/start — salomlashadi va kontakt so‘raydi', async () => {
+      const c = ctx({ chat: { id: 9001, type: 'private' } });
+      await handlers.start!(c);
       expect(c.reply).toHaveBeenCalledWith(
         expect.stringContaining('xush kelibsiz, Ali!'),
         expect.anything(),
+      );
+    });
+
+    it('/start guruhda — kontakt tugmasisiz, shaxsiy chatga yo‘naltiradi', async () => {
+      const c = ctx({ chat: { id: -1001234, type: 'supergroup' } });
+      await handlers.start!(c);
+      expect(c.reply).toHaveBeenCalledTimes(1);
+      expect(c.reply).toHaveBeenCalledWith(
+        expect.stringContaining('shaxsiy chatda'),
       );
     });
 
@@ -400,11 +424,18 @@ describe('TelegramService', () => {
       );
     });
 
-    it('text — kontaktsiz e’tiborsiz', async () => {
+    it('text — kontaktsiz lead yaratilmaydi, /start eslatiladi', async () => {
       const c = ctx({ message: { text: 'salom' } });
       await handlers.on.text(c);
       expect(leads.create).not.toHaveBeenCalled();
-      expect(c.reply).not.toHaveBeenCalled();
+      expect(c.reply).toHaveBeenCalledWith(expect.stringContaining('/start'));
+    });
+
+    it('bot.catch — handler xatosi log qilinadi, crash yo‘q', () => {
+      process.env.TELEGRAM_BOT_TOKEN = 'tok';
+      service.onModuleInit();
+      expect(() => handlers.catch?.(new Error('boom'))).not.toThrow();
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('boom'));
     });
 
     it('text — "/" bilan boshlangan buyruqlar e’tiborsiz', async () => {

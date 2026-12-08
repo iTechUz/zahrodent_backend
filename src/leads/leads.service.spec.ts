@@ -22,7 +22,7 @@ describe('LeadsService', () => {
   >;
   let gateway: jest.Mocked<Pick<NotificationsGateway, 'sendNewLead'>>;
   let tg: { enqueue: jest.Mock };
-  let notifier: { notifyLeadReceived: jest.Mock };
+  let notifier: { notifyLeadReceived: jest.Mock; notifyLeadStatus: jest.Mock };
 
   const lead = { id: 'l1', name: 'Ali', phone: '+998901112233' } as any;
 
@@ -38,7 +38,10 @@ describe('LeadsService', () => {
     };
     gateway = { sendNewLead: jest.fn() };
     tg = { enqueue: jest.fn().mockResolvedValue({}) };
-    notifier = { notifyLeadReceived: jest.fn().mockResolvedValue('sms') };
+    notifier = {
+      notifyLeadReceived: jest.fn().mockResolvedValue('sms'),
+      notifyLeadStatus: jest.fn().mockResolvedValue(true),
+    };
     service = new LeadsService(
       repo as unknown as LeadsRepository,
       gateway as unknown as NotificationsGateway,
@@ -56,7 +59,8 @@ describe('LeadsService', () => {
       );
     });
 
-    it('website re-submit with an open lead → returns it, no new row, no ping', async () => {
+    it('website re-submit with an open lead → returns it, no new row, no new-lead ping, short duplicate note to the group', async () => {
+      process.env.TELEGRAM_LEADS_CHAT_ID = '-100123';
       repo.findOpenByPhoneSince.mockResolvedValue(lead);
       const r = await service.create({
         name: 'Ali',
@@ -66,6 +70,17 @@ describe('LeadsService', () => {
       expect(r).toBe(lead);
       expect(repo.create).not.toHaveBeenCalled();
       expect(gateway.sendNewLead).not.toHaveBeenCalled();
+      await new Promise((r) => setImmediate(r));
+      expect(tg.enqueue).toHaveBeenCalledTimes(1);
+      expect(tg.enqueue).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: 'lead_group',
+          chatId: '-100123',
+          leadId: 'l1',
+          text: expect.stringContaining('Takroriy'),
+        }),
+      );
+      delete process.env.TELEGRAM_LEADS_CHAT_ID;
     });
 
     it('CRM-entered leads are never deduped', async () => {
@@ -291,6 +306,58 @@ describe('LeadsService', () => {
         expect.any(Date),
       );
       expect(repo.update).not.toHaveBeenCalled();
+    });
+
+    it('update — status o‘zgarganda mijozga xabar ketadi, o‘zgarmasa ketmaydi', async () => {
+      repo.findById.mockResolvedValue(lead);
+      repo.update.mockResolvedValue({ ...lead, status: 'contacted' });
+      await service.update('l1', { status: 'contacted' });
+      expect(notifier.notifyLeadStatus).toHaveBeenCalledWith(
+        expect.objectContaining({ status: 'contacted' }),
+        'contacted',
+      );
+      notifier.notifyLeadStatus.mockClear();
+      repo.findById.mockResolvedValue({ ...lead, status: 'contacted' });
+      await service.update('l1', { status: 'contacted' });
+      await service.update('l1', { notes: 'x' });
+      expect(notifier.notifyLeadStatus).not.toHaveBeenCalled();
+    });
+
+    it('update — converted bo‘lganda ham mijozga xabar ketadi', async () => {
+      repo.findById.mockResolvedValue({ ...lead, status: 'proposal' });
+      repo.updateAndEnsurePatient.mockResolvedValue({
+        ...lead,
+        status: 'converted',
+      });
+      await service.update('l1', { status: 'converted' });
+      expect(notifier.notifyLeadStatus).toHaveBeenCalledWith(
+        expect.objectContaining({ status: 'converted' }),
+        'converted',
+      );
+    });
+
+    it('update — telefon kanonik +998 formatga keltiriladi', async () => {
+      repo.findById.mockResolvedValue(lead);
+      repo.update.mockResolvedValue(lead);
+      await service.update('l1', { phone: '90 123-45-67' });
+      expect(repo.update).toHaveBeenCalledWith('l1', {
+        phone: '+998901234567',
+      });
+    });
+
+    it('update — converted bilan yangi telefon bemorga ham shu raqam bilan uzatiladi', async () => {
+      repo.findById.mockResolvedValue({ ...lead, status: 'proposal' });
+      repo.updateAndEnsurePatient.mockResolvedValue(lead);
+      await service.update('l1', {
+        status: 'converted',
+        phone: '901234567',
+      });
+      expect(repo.updateAndEnsurePatient).toHaveBeenCalledWith(
+        'l1',
+        { status: 'converted', phone: '+998901234567' },
+        expect.objectContaining({ phone: '+998901234567' }),
+        expect.any(Date),
+      );
     });
 
     it('update — allaqachon converted bo‘lsa takroran bemor yaratilmaydi', async () => {

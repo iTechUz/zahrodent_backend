@@ -45,6 +45,12 @@ function daysBetween(a: string, b: string): number {
 /**
  * Clinic dashboard numbers. Doctors see only their own patients/bookings;
  * money fields are admin-only (null for everybody else).
+ *
+ * Period rule shared by every series (dashboard month figures, monthly, daily,
+ * sources): when a period is given and `endDate` is omitted, the upper bound
+ * is today (Asia/Tashkent) — bookings, money and new patients alike. No period
+ * at all: dashboard/monthly/daily use their own default window, sources are
+ * all-time.
  */
 @Injectable()
 export class AnalyticsService {
@@ -58,6 +64,8 @@ export class AnalyticsService {
         ? { AND: [{ deletedAt: null }, doctorPatientsWhere(doctorId)] }
         : { deletedAt: null }) as Prisma.PatientWhereInput,
       bookings: (doctorId ? { doctorId } : {}) as Prisma.BookingWhereInput,
+      // A doctor only counts themselves, never the other doctors.
+      doctors: (doctorId ? { id: doctorId } : {}) as Prisma.DoctorWhereInput,
       canSeeMoney: user.role === 'admin',
     };
   }
@@ -93,20 +101,41 @@ export class AnalyticsService {
       pendingBookings,
       activeDoctors,
       totalDoctors,
+      periodBookingsByStatus,
     ] = await Promise.all([
       this.repo.countPatients(scope.patients),
       this.repo.countPatients({
         AND: [scope.patients, { createdAt: monthRange }],
       }),
-      this.repo.countBookings({ ...scope.bookings, date: day }),
+      // Cancelled / no-show slots are not "today's bookings".
+      this.repo.countBookings({
+        ...scope.bookings,
+        date: day,
+        status: { notIn: ['cancelled', 'no-show'] },
+      }),
       this.repo.countBookings({
         ...scope.bookings,
         date: day,
         status: 'completed',
       }),
-      this.repo.countBookings({ ...scope.bookings, status: 'pending' }),
-      this.repo.countDoctors({ bookings: { some: { date: day } } }),
-      this.repo.countDoctors(),
+      // Only still-upcoming pending bookings (today onwards), not stale ones.
+      this.repo.countBookings({
+        ...scope.bookings,
+        status: 'pending',
+        date: { gte: day },
+      }),
+      this.repo.countDoctors({
+        ...scope.doctors,
+        bookings: {
+          some: { date: day, status: { notIn: ['cancelled', 'no-show'] } },
+        },
+      }),
+      this.repo.countDoctors(scope.doctors),
+      // Bookings inside the selected period, split by status.
+      this.repo.countBookingsByStatus({
+        ...scope.bookings,
+        date: monthRange,
+      }),
     ]);
 
     let money: Pick<
@@ -161,6 +190,7 @@ export class AnalyticsService {
       pendingBookings,
       activeDoctors,
       totalDoctors,
+      periodBookingsByStatus,
       ...money,
     };
   }
@@ -333,10 +363,9 @@ export class AnalyticsService {
   ): Promise<SourcePointDto[]> {
     const scope = this.scopes(user);
     const hasPeriod = !!(period.startDate || period.endDate);
-    if (hasPeriod && period.startDate && period.endDate) {
-      this.assertPeriod(period.startDate, period.endDate);
-    }
-    const range = dateOnlyColumnRange(period.startDate, period.endDate);
+    const end = period.endDate ?? todayInTashkent();
+    if (hasPeriod) this.assertPeriod(period.startDate, end);
+    const range = dateOnlyColumnRange(period.startDate, end);
     const rows =
       type === 'patients'
         ? await this.repo.patientsBySource(

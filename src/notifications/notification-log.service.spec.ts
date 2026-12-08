@@ -1,6 +1,10 @@
 import { NotFoundException } from '@nestjs/common';
 import {
+  DELIVERY_ALERT_KIND,
   MAX_ATTEMPTS,
+  TELEGRAM_TEXT_MAX,
+  clampText,
+  isDeadChatError,
   NotificationLogService,
   isPermanentTelegramError,
   retryDelayMs,
@@ -46,56 +50,45 @@ describe('NotificationLogService', () => {
     });
   });
 
-  it('lead group message goes to TELEGRAM_LEADS_TOPIC_ID, falls back to General if the topic is gone', async () => {
-    const OLD = process.env;
-    process.env = {
-      ...OLD,
-      TELEGRAM_LEADS_CHAT_ID: '-100',
-      TELEGRAM_LEADS_TOPIC_ID: '55',
-    };
-    try {
+  describe('bookings topic', () => {
+    const OLD = { ...process.env };
+    beforeEach(() => {
+      process.env.TELEGRAM_STATUS_CHAT_ID = '-100';
+    });
+    afterEach(() => {
+      process.env = { ...OLD };
+    });
+
+    it('booking group message goes to TELEGRAM_BOOKINGS_TOPIC_ID', async () => {
+      process.env.TELEGRAM_BOOKINGS_TOPIC_ID = '77';
+      await svc.enqueue({
+        kind: 'booking_status_group',
+        chatId: '-100',
+        text: 'hi',
+      });
+      expect(tg.sendMessage).toHaveBeenCalledWith('-100', 'hi', {
+        message_thread_id: 77,
+      });
+    });
+
+    it('lead group message goes to TELEGRAM_LEADS_TOPIC_ID, else the bookings topic', async () => {
+      process.env.TELEGRAM_LEADS_CHAT_ID = '-100';
+      process.env.TELEGRAM_LEADS_TOPIC_ID = '55';
+      process.env.TELEGRAM_BOOKINGS_TOPIC_ID = '77';
       await svc.enqueue({ kind: 'lead_group', chatId: '-100', text: 'new' });
       expect(tg.sendMessage).toHaveBeenLastCalledWith('-100', 'new', {
         message_thread_id: 55,
       });
-      tg.sendMessage
-        .mockResolvedValueOnce({
-          ok: false,
-          error: '400: message thread not found',
-        })
-        .mockResolvedValueOnce({ ok: true });
-      await svc.enqueue({ kind: 'lead_group', chatId: '-100', text: 'new2' });
-      expect(tg.sendMessage).toHaveBeenLastCalledWith(
-        '-100',
-        'new2',
-        undefined,
-      );
       delete process.env.TELEGRAM_LEADS_TOPIC_ID;
-      await svc.enqueue({ kind: 'lead_group', chatId: '-100', text: 'new3' });
-      expect(tg.sendMessage).toHaveBeenLastCalledWith(
-        '-100',
-        'new3',
-        undefined,
-      );
-      process.env.TELEGRAM_BOOKINGS_TOPIC_ID = '77';
-      await svc.enqueue({ kind: 'lead_group', chatId: '-100', text: 'new4' });
-      expect(tg.sendMessage).toHaveBeenLastCalledWith('-100', 'new4', {
+      await svc.enqueue({ kind: 'lead_group', chatId: '-100', text: 'new2' });
+      expect(tg.sendMessage).toHaveBeenLastCalledWith('-100', 'new2', {
         message_thread_id: 77,
       });
-    } finally {
-      process.env = OLD;
-    }
-  });
+    });
 
-  it('status change goes to TELEGRAM_STATUS_TOPIC_ID, else TELEGRAM_BOOKINGS_TOPIC_ID', async () => {
-    const OLD = process.env;
-    process.env = {
-      ...OLD,
-      TELEGRAM_LEADS_CHAT_ID: '-100',
-      TELEGRAM_STATUS_TOPIC_ID: '88',
-      TELEGRAM_BOOKINGS_TOPIC_ID: '77',
-    };
-    try {
+    it('status change goes to TELEGRAM_STATUS_TOPIC_ID, else the bookings topic', async () => {
+      process.env.TELEGRAM_STATUS_TOPIC_ID = '88';
+      process.env.TELEGRAM_BOOKINGS_TOPIC_ID = '77';
       await svc.enqueue({
         kind: 'booking_status_group',
         chatId: '-100',
@@ -113,9 +106,63 @@ describe('NotificationLogService', () => {
       expect(tg.sendMessage).toHaveBeenLastCalledWith('-100', 's2', {
         message_thread_id: 77,
       });
-    } finally {
-      process.env = OLD;
-    }
+    });
+
+    it('without the env var it stays in General (no thread id)', async () => {
+      delete process.env.TELEGRAM_BOOKINGS_TOPIC_ID;
+      await svc.enqueue({
+        kind: 'booking_status_group',
+        chatId: '-100',
+        text: 'hi',
+      });
+      expect(tg.sendMessage).toHaveBeenCalledWith('-100', 'hi', undefined);
+    });
+
+    it('an invalid topic id is ignored', async () => {
+      process.env.TELEGRAM_BOOKINGS_TOPIC_ID = 'abc';
+      await svc.enqueue({
+        kind: 'booking_status_group',
+        chatId: '-100',
+        text: 'hi',
+      });
+      expect(tg.sendMessage).toHaveBeenCalledWith('-100', 'hi', undefined);
+    });
+
+    it('other kinds (leads) and patient chats are not moved to the topic', async () => {
+      process.env.TELEGRAM_BOOKINGS_TOPIC_ID = '77';
+      await svc.enqueue({ kind: 'lead_group', chatId: '-100', text: 'a' });
+      await svc.enqueue({
+        kind: 'booking_status_group',
+        chatId: '555',
+        text: 'b',
+      });
+      expect(tg.sendMessage).toHaveBeenNthCalledWith(1, '-100', 'a', undefined);
+      expect(tg.sendMessage).toHaveBeenNthCalledWith(2, '555', 'b', undefined);
+    });
+
+    it('a deleted topic falls back to General instead of losing the message', async () => {
+      process.env.TELEGRAM_BOOKINGS_TOPIC_ID = '77';
+      tg.sendMessage
+        .mockResolvedValueOnce({
+          ok: false,
+          error: '400: Bad Request: message thread not found',
+        })
+        .mockResolvedValueOnce({ ok: true });
+      await svc.enqueue({
+        kind: 'booking_status_group',
+        chatId: '-100',
+        text: 'hi',
+      });
+      expect(tg.sendMessage).toHaveBeenNthCalledWith(
+        2,
+        '-100',
+        'hi',
+        undefined,
+      );
+      expect(db.notificationLog.update.mock.calls[0][0].data).toMatchObject({
+        status: 'sent',
+      });
+    });
   });
 
   it('passes inline keyboard as reply_markup', async () => {
@@ -199,5 +246,123 @@ describe('NotificationLogService', () => {
     );
     expect(isPermanentTelegramError('ETIMEDOUT')).toBe(false);
     expect(retryDelayMs(1)).toBe(60_000);
+  });
+
+  describe('reliability', () => {
+    const saved = {
+      a: process.env.TELEGRAM_LEADS_CHAT_ID,
+      b: process.env.TELEGRAM_STATUS_CHAT_ID,
+    };
+    beforeEach(() => {
+      process.env.TELEGRAM_LEADS_CHAT_ID = '-100';
+      delete process.env.TELEGRAM_STATUS_CHAT_ID;
+      db.patient = {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        findUnique: jest.fn().mockResolvedValue({
+          firstName: 'Ali',
+          lastName: 'V',
+          phone: '+998901234567',
+        }),
+      };
+    });
+    afterEach(() => {
+      for (const [k, v] of [
+        ['TELEGRAM_LEADS_CHAT_ID', saved.a],
+        ['TELEGRAM_STATUS_CHAT_ID', saved.b],
+      ] as const) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    });
+
+    it('enqueue creates the row already claimed (poller cannot double-send)', async () => {
+      await svc.enqueue({ kind: 'k', chatId: '1', text: 'x' });
+      const at = db.notificationLog.create.mock.calls[0][0].data.nextAttemptAt;
+      expect(at.getTime()).toBeGreaterThan(Date.now() + 60_000);
+    });
+
+    it('long text is clamped to Telegram limit', async () => {
+      await svc.enqueue({ kind: 'k', chatId: '1', text: 'a'.repeat(5000) });
+      const text = db.notificationLog.create.mock.calls[0][0].data.text;
+      expect(text).toHaveLength(TELEGRAM_TEXT_MAX);
+      expect(clampText('short')).toBe('short');
+    });
+
+    it('patient blocked the bot → chat unlinked + staff alert with patient', async () => {
+      tg.sendMessage
+        .mockResolvedValueOnce({
+          ok: false,
+          error: '403: Forbidden: bot was blocked by the user',
+        })
+        .mockResolvedValue({ ok: true });
+      await svc.enqueue({
+        kind: 'reminder_24h',
+        chatId: '555',
+        text: 'x',
+        patientId: 'p1',
+      });
+      expect(db.patient.updateMany).toHaveBeenCalledWith({
+        where: { id: 'p1', telegramChatId: '555' },
+        data: { telegramChatId: null },
+      });
+      const alert = db.notificationLog.create.mock.calls.find(
+        (c: any) => c[0].data.kind === DELIVERY_ALERT_KIND,
+      )[0].data;
+      expect(alert.chatId).toBe('-100');
+      expect(alert.text).toContain('reminder_24h');
+      expect(alert.text).toContain('Ali V');
+      expect(alert.text).toContain('+998901234567');
+    });
+
+    it('failed alert itself / failure of the group chat → no alert loop', async () => {
+      tg.sendMessage.mockResolvedValue({
+        ok: false,
+        error: '400: Bad Request: chat not found',
+      });
+      await svc.enqueue({
+        kind: DELIVERY_ALERT_KIND,
+        chatId: '-100',
+        text: 'x',
+      });
+      await svc.enqueue({ kind: 'lead_group', chatId: '-100', text: 'x' });
+      expect(db.notificationLog.create).toHaveBeenCalledTimes(2);
+    });
+
+    it('transient failure → no unlink, no alert', async () => {
+      tg.sendMessage.mockResolvedValue({ ok: false, error: 'ETIMEDOUT' });
+      await svc.enqueue({ kind: 'k', chatId: '5', text: 'x', patientId: 'p1' });
+      expect(db.patient.updateMany).not.toHaveBeenCalled();
+      expect(db.notificationLog.create).toHaveBeenCalledTimes(1);
+    });
+
+    it('retry: failed row is claimed atomically, then sent; lost claim → no send', async () => {
+      db.notificationLog.findUnique.mockResolvedValue(
+        row({ status: 'failed', attempts: 3 }),
+      );
+      await svc.retry('n1');
+      expect(db.notificationLog.updateMany.mock.calls[0][0].where).toEqual({
+        id: 'n1',
+        status: 'failed',
+      });
+      expect(tg.sendMessage).toHaveBeenCalledTimes(1);
+      tg.sendMessage.mockClear();
+      db.notificationLog.updateMany.mockResolvedValue({ count: 0 });
+      await svc.retry('n1');
+      expect(tg.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it('retry: pending (in flight) row is not sent a second time', async () => {
+      db.notificationLog.findUnique.mockResolvedValue(row());
+      await svc.retry('n1');
+      expect(tg.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it('isDeadChatError', () => {
+      expect(
+        isDeadChatError('403: Forbidden: bot was blocked by the user'),
+      ).toBe(true);
+      expect(isDeadChatError('400: Bad Request: chat not found')).toBe(true);
+      expect(isDeadChatError('429: Too Many Requests')).toBe(false);
+    });
   });
 });

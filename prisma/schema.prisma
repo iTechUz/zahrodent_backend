@@ -51,6 +51,8 @@ model Patient {
   firstName      String    @map("first_name")
   lastName       String    @map("last_name")
   age            Int
+  /// Source of truth for age when set (age column = snapshot at last write).
+  birthYear      Int?      @map("birth_year")
   phone          String
   address        String    @default("")
   workplace      String    @default("")
@@ -293,6 +295,8 @@ model Lead {
   doctor      String?
   /// Preferred visit, "YYYY-MM-DD" or "YYYY-MM-DD HH:mm" (Asia/Tashkent).
   preferredAt String?  @map("preferred_at")
+  /// Set by the bot only when the person shared THEIR OWN contact (status updates go here).
+  telegramChatId String? @map("telegram_chat_id")
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
 

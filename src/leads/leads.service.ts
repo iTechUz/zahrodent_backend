@@ -14,6 +14,7 @@ import {
   tashkentInstantRange,
   todayInTashkent,
 } from '../common/utils/date.util';
+import { leadsChatId } from '../telegram/dev-defaults';
 
 /** Sources announced in the staff group (CRM-entered leads are not). */
 const NOTIFIED_SOURCES = ['website', 'telegram_bot'];
@@ -92,8 +93,12 @@ export class LeadsService {
         phone,
         new Date(Date.now() - LEAD_DEDUPE_WINDOW_MS),
       );
-      // Same person re-submitting: keep one lead, no second staff ping.
-      if (dup) return dup;
+      // Same person re-submitting: keep one lead, but tell staff in the group
+      // (short "takroriy" note) so the submission doesn't look lost.
+      if (dup) {
+        void this.notifyLeadsChatDuplicate(dup, dto.source ?? '');
+        return dup;
+      }
     }
     const lead = await this.leadsRepository.create({
       ...dto,
@@ -114,7 +119,7 @@ export class LeadsService {
    */
   private async notifyLeadsChat(lead: Lead): Promise<void> {
     try {
-      const chatId = process.env.TELEGRAM_LEADS_CHAT_ID?.trim();
+      const chatId = leadsChatId();
       if (!chatId || !NOTIFIED_SOURCES.includes(lead.source)) return;
       await this.outbox.enqueue({
         kind: 'lead_group',
@@ -125,6 +130,32 @@ export class LeadsService {
     } catch (e) {
       this.logger.warn(
         `Lead Telegram guruhiga yuborilmadi: ${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
+  }
+
+  /** Short note in the leads topic that an open lead's phone was submitted again. */
+  private async notifyLeadsChatDuplicate(
+    lead: Lead,
+    source: string,
+  ): Promise<void> {
+    try {
+      const chatId = leadsChatId();
+      if (!chatId || !NOTIFIED_SOURCES.includes(source)) return;
+      await this.outbox.enqueue({
+        kind: 'lead_group',
+        chatId,
+        text: [
+          '🔁 Takroriy murojaat (24 soat ichida shu raqamdan ariza bor)',
+          `👤 ${clean(lead.name, 100)}`,
+          `📞 ${clean(lead.phone, 30)}`,
+          `📍 ${SOURCE_LABELS[source] ?? clean(source, 40)}`,
+        ].join('\n'),
+        leadId: lead.id,
+      });
+    } catch (e) {
+      this.logger.warn(
+        `Takroriy murojaat guruhga yuborilmadi: ${e instanceof Error ? e.message : String(e)}`,
       );
     }
   }
@@ -173,16 +204,35 @@ export class LeadsService {
   async update(id: string, dto: UpdateLeadDto) {
     const lead = await this.leadsRepository.findById(id);
     if (!lead) throw new NotFoundException('Murojaat topilmadi');
-    // First move to "converted" → the lead becomes a patient automatically.
-    if (dto.status === 'converted' && lead.status !== 'converted') {
-      return this.leadsRepository.updateAndEnsurePatient(
+    // Same canonical phone as on create.
+    const data: UpdateLeadDto = { ...dto };
+    if (dto.phone !== undefined) {
+      data.phone = normalizeUzPhone(dto.phone) ?? dto.phone.trim();
+    }
+    // First move to "converted" → the lead becomes a patient automatically
+    // (the repository re-checks inside a transaction: concurrent-safe).
+    if (data.status === 'converted' && lead.status !== 'converted') {
+      const converted = await this.leadsRepository.updateAndEnsurePatient(
         id,
-        dto,
-        { ...lead, ...dto },
+        data,
+        {
+          name: data.name ?? lead.name,
+          phone: data.phone ?? lead.phone,
+          source: lead.source,
+          service: data.service ?? lead.service,
+          message: data.message ?? lead.message,
+        },
         parseDateOnlyToUTC(todayInTashkent()),
       );
+      void this.clientNotifier.notifyLeadStatus(converted, 'converted');
+      return converted;
     }
-    return this.leadsRepository.update(id, dto);
+    const updated = await this.leadsRepository.update(id, data);
+    // Tell the person (if they linked the bot) — fire-and-forget, never fails the update.
+    if (data.status && data.status !== lead.status) {
+      void this.clientNotifier.notifyLeadStatus(updated, data.status);
+    }
+    return updated;
   }
 
   async remove(id: string) {

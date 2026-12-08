@@ -3,12 +3,21 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { dateOnlyColumnRange } from '../common/utils/date.util';
+import {
+  dateOnlyColumnRange,
+  toDateOnlyString,
+} from '../common/utils/date.util';
+import {
+  DEFAULT_DURATION_MIN,
+  scheduleViolation,
+} from '../bookings/schedule-conflict';
 import { Prisma } from '@prisma/client';
 import { DoctorsRepository, DoctorWithUser } from './doctors.repository';
 import { UsersService } from '../users/users.service';
 import { orderByOption, PaginatedResponse } from '../common/dto/pagination.dto';
 import { DoctorsQueryDto } from './dto/doctors-query.dto';
+import { AuthUserView } from '../auth/auth.service';
+import { doctorScopeId } from '../common/auth/doctor-scope';
 
 export const DOCTOR_NOT_FOUND = 'Shifokor topilmadi';
 export const DOCTOR_HAS_HISTORY =
@@ -23,8 +32,13 @@ export class DoctorsService {
     private readonly usersService: UsersService,
   ) {}
 
+  /**
+   * A `doctor` user only ever sees their own record (never colleagues);
+   * other roles see everybody.
+   */
   async findAll(
     query: DoctorsQueryDto,
+    user?: AuthUserView,
   ): Promise<PaginatedResponse<ReturnType<DoctorsService['toResponse']>>> {
     const { search, specialty } = query;
     const pageNum = Number(query.page || 0);
@@ -32,6 +46,8 @@ export class DoctorsService {
     const skip = pageNum * limitNum;
 
     const where: Prisma.DoctorWhereInput = {};
+    const scopedDoctorId = user ? doctorScopeId(user) : null;
+    if (scopedDoctorId) where.id = scopedDoctorId;
 
     if (specialty && specialty !== 'all') {
       where.specialty = specialty;
@@ -55,7 +71,11 @@ export class DoctorsService {
     return { data: data.map((d) => this.toResponse(d)), total };
   }
 
-  async findOne(id: string) {
+  async findOne(id: string, user?: AuthUserView) {
+    const scopedDoctorId = user ? doctorScopeId(user) : null;
+    if (scopedDoctorId && id !== scopedDoctorId) {
+      throw new NotFoundException(DOCTOR_NOT_FOUND);
+    }
     const d = await this.doctorsRepository.findById(id);
     if (!d) throw new NotFoundException(DOCTOR_NOT_FOUND);
     return this.toResponse(d);
@@ -148,7 +168,14 @@ export class DoctorsService {
     if (userOp && 'update' in userOp) {
       await this.usersService.revokeSessions(userOp.update.id);
     }
-    return this.toResponse(d);
+    if (dto.schedule === undefined && dto.daysOff === undefined) {
+      return this.toResponse(d);
+    }
+    // Existing bookings are not cancelled — just reported to the admin.
+    return {
+      ...this.toResponse(d),
+      scheduleConflicts: await this.countScheduleConflicts(d),
+    };
   }
 
   async remove(id: string) {
@@ -200,9 +227,14 @@ export class DoctorsService {
 
     return rawStats
       .map((s) => {
+        // Completed bookings / non-cancelled bookings (arrived and no-show stay
+        // in the denominator), capped at 100.
         const conversionRate =
           s.totalBookings > 0
-            ? Math.round((s.totalVisits / s.totalBookings) * 100)
+            ? Math.min(
+                100,
+                Math.round((s.completedBookings / s.totalBookings) * 100),
+              )
             : 0;
 
         const avgCheck =
@@ -215,6 +247,24 @@ export class DoctorsService {
         };
       })
       .sort((a, b) => b.totalRevenue - a.totalRevenue); // Sort by revenue by default
+  }
+
+  /** Active future bookings that no longer fit the doctor's schedule/days off. */
+  private async countScheduleConflicts(d: DoctorWithUser): Promise<number> {
+    try {
+      const rows = await this.doctorsRepository.findActiveFutureBookings(d.id);
+      return rows.filter(
+        (b) =>
+          scheduleViolation(
+            d,
+            toDateOnlyString(b.date),
+            b.time,
+            b.service?.duration || DEFAULT_DURATION_MIN,
+          ) !== null,
+      ).length;
+    } catch {
+      return 0;
+    }
   }
 
   private toResponse(d: DoctorWithUser) {

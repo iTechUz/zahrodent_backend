@@ -11,6 +11,11 @@ import { TelegramBotRegistry } from './telegram-bot.registry';
 import { normalizeUzPhone } from '../common/utils/phone.util';
 import { PrismaService } from '../database/prisma.service';
 import { RemindersService } from '../notifications/reminders.service';
+import { NotificationLogService } from '../notifications/notification-log.service';
+import { oneLine } from '../common/utils/text.util';
+import { formatReminderDate } from '../settings/reminder-template';
+import { toDateOnlyString } from '../common/utils/date.util';
+import { statusChatId, telegramBotToken } from './dev-defaults';
 
 /** Max leads one Telegram user can create per window (spam guard). */
 export const TELEGRAM_LEAD_LIMIT = 3;
@@ -36,6 +41,7 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     private readonly registry: TelegramBotRegistry,
     private readonly prisma?: PrismaService,
     private readonly reminders?: RemindersService,
+    private readonly outbox?: NotificationLogService,
   ) {}
 
   onModuleInit() {
@@ -43,7 +49,7 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
       this.logger.log("TELEGRAM_BOT_ENABLED=false — Telegram bot o'chirilgan.");
       return;
     }
-    const token = process.env.TELEGRAM_BOT_TOKEN;
+    const token = telegramBotToken();
     if (!token) {
       this.logger.warn(
         'TELEGRAM_BOT_TOKEN topilmadi. Telegram bot ishlamaydi.',
@@ -111,6 +117,15 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
         String(chatId),
       );
       if (n) this.logger.log(`Telegram chat ${n} ta bemor kartasiga bog'landi`);
+      // Same for the person's applications (status updates), still only their own contact.
+      if (this.prisma) {
+        const l = await this.prisma.lead.updateMany({
+          where: { phone },
+          data: { telegramChatId: String(chatId) },
+        });
+        if (l.count)
+          this.logger.log(`Telegram chat ${l.count} ta arizaga bog'landi`);
+      }
     } catch (err) {
       this.logger.warn(
         `Bemorni Telegram chatga bog'lashda xato: ${err instanceof Error ? err.message : String(err)}`,
@@ -134,7 +149,18 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
       select: {
         status: true,
         feedbackRating: true,
-        patient: { select: { telegramChatId: true } },
+        date: true,
+        time: true,
+        patientId: true,
+        patient: {
+          select: {
+            telegramChatId: true,
+            firstName: true,
+            lastName: true,
+            phone: true,
+          },
+        },
+        doctor: { select: { firstName: true, lastName: true } },
       },
     });
     if (
@@ -150,7 +176,38 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
       where: { id: bookingId, feedbackRating: null },
       data: { feedbackRating: rating, feedbackAt: new Date() },
     });
-    return r.count ? 'saved' : 'already';
+    if (!r.count) return 'already';
+    if (rating <= 3) await this.alertLowRating(bookingId, rating, b);
+    return 'saved';
+  }
+
+  /** Low ratings (1-3) are pushed to the staff group so someone follows up. */
+  private async alertLowRating(
+    bookingId: string,
+    rating: number,
+    b: {
+      date: Date;
+      time: string;
+      patientId: string;
+      patient: { firstName: string; lastName: string; phone: string };
+      doctor: { firstName: string; lastName: string };
+    },
+  ) {
+    const group = statusChatId();
+    if (!group || !this.outbox) return;
+    await this.outbox.enqueue({
+      kind: 'feedback_low_group',
+      chatId: group,
+      text: [
+        `⭐ Past baho: ${rating}/5`,
+        `👤 ${oneLine(`${b.patient.firstName} ${b.patient.lastName}`, 100)}`,
+        `📞 ${oneLine(b.patient.phone, 30)}`,
+        `🦷 ${oneLine(`${b.doctor.firstName} ${b.doctor.lastName}`, 100)}`,
+        `📅 ${formatReminderDate(toDateOnlyString(b.date))} ${b.time}`,
+        `Qabul: ${bookingId}`,
+      ].join('\n'),
+      patientId: b.patientId,
+    });
   }
 
   /** Sliding-window limit per Telegram user; records the attempt if allowed. */
@@ -174,15 +231,31 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
   }
 
   private registerCommands(bot: Telegraf) {
-    bot.start((ctx) => {
-      ctx.reply(
-        `Zahro Dental klinikasiga xush kelibsiz, ${ctx.from.first_name}!\n\nIltimos, telefon raqamingizni yuboring:`,
-        Markup.keyboard([
-          Markup.button.contactRequest('📱 Telefon raqamni yuborish'),
-        ])
-          .resize()
-          .oneTime(),
-      );
+    // Staff helper: shows the chat id to put into TELEGRAM_STATUS_CHAT_ID.
+    bot.command('chatid', (ctx) => ctx.reply(`Chat ID: ${ctx.chat.id}`));
+
+    bot.start(async (ctx) => {
+      try {
+        // Telegram rejects contact-request buttons outside private chats.
+        if (ctx.chat.type !== 'private') {
+          await ctx.reply(
+            'Zahro Dental klinikasiga xush kelibsiz! Murojaat qoldirish uchun botga shaxsiy chatda /start yuboring.',
+          );
+          return;
+        }
+        await ctx.reply(
+          `Zahro Dental klinikasiga xush kelibsiz, ${ctx.from.first_name}!\n\nIltimos, telefon raqamingizni yuboring:`,
+          Markup.keyboard([
+            Markup.button.contactRequest('📱 Telefon raqamni yuborish'),
+          ])
+            .resize()
+            .oneTime(),
+        );
+      } catch (err) {
+        this.logger.warn(
+          `/start javobida xato: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
     });
 
     bot.on('contact', async (ctx) => {
@@ -335,7 +408,16 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
           this.logger.error('Error creating lead:', error);
           await ctx.reply('Xatolik yuz berdi.');
         }
+      } else {
+        await ctx.reply(
+          "Murojaat qoldirish uchun /start buyrug'ini bosing va telefon raqamingizni yuboring.",
+        );
       }
+    });
+
+    // Never let a handler error (e.g. an expired callback) kill the poller.
+    bot.catch((err) => {
+      this.logger.warn(`Telegram handler xatosi: ${String(err)}`);
     });
   }
 }
