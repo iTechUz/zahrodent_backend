@@ -155,6 +155,17 @@ export class DoctorsRepository {
       select: { doctorId: true, patientId: true },
     });
 
+    // Patients currently assigned to each doctor (Patient.assignedDoctorId). An assignment has
+    // no date, so `range` does not apply; archived patients are left out.
+    const assignedStats = await this.prisma.patient.groupBy({
+      by: ['assignedDoctorId'],
+      _count: { id: true },
+      where: { deletedAt: null, assignedDoctorId: { not: null } },
+    });
+    const assignedCount = new Map(
+      assignedStats.map((s) => [s.assignedDoctorId, s._count.id]),
+    );
+
     const doctorUniquePatients = new Map<string, Set<string>>();
     const addPatient = (doctorId: string, patientId: string) => {
       if (!doctorUniquePatients.has(doctorId))
@@ -190,7 +201,10 @@ export class DoctorsRepository {
         completedBookings: completedCount,
         totalVisits:
           (vStat?._count.id || 0) + (doctorBookingOnlyVisits.get(d.id) ?? 0),
+        /** treated: distinct patients with a completed visit (or a completed visit-less booking) */
         uniquePatients: doctorUniquePatients.get(d.id)?.size || 0,
+        /** assigned: patients whose assignedDoctorId is this doctor */
+        assignedPatients: assignedCount.get(d.id) ?? 0,
         totalRevenue: vStat?._sum.price || 0,
       };
     });
