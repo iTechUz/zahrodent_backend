@@ -449,6 +449,7 @@ describe('DoctorsService', () => {
       specialty: 'S',
       phone: 'p',
       uniquePatients: 0,
+      assignedPatients: 0,
     };
 
     it('conversion, avgCheck hisoblanadi va revenue bo‘yicha saralanadi', async () => {

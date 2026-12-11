@@ -17,6 +17,7 @@ describe('DoctorsRepository', () => {
       },
       visit: { count: jest.fn(), groupBy: jest.fn() },
       booking: { groupBy: jest.fn(), findMany: jest.fn(), count: jest.fn() },
+      patient: { groupBy: jest.fn().mockResolvedValue([]) },
     };
     repo = new DoctorsRepository(prisma as PrismaService);
   });
@@ -113,6 +114,10 @@ describe('DoctorsRepository', () => {
       { doctorId: 'd2', patientId: 'p4' },
       { doctorId: 'd2', patientId: 'p4' },
     ]);
+    // currently assigned patients: d1 = 7, d2 = none
+    prisma.patient.groupBy.mockResolvedValue([
+      { assignedDoctorId: 'd1', _count: { id: 7 } },
+    ]);
     prisma.visit.groupBy
       .mockResolvedValueOnce([
         { doctorId: 'd1', _count: { id: 3 }, _sum: { price: 600 } },
@@ -134,6 +139,7 @@ describe('DoctorsRepository', () => {
         completedBookings: 2,
         totalVisits: 4,
         uniquePatients: 3,
+        assignedPatients: 7,
         totalRevenue: 600,
       },
       {
@@ -146,9 +152,15 @@ describe('DoctorsRepository', () => {
         completedBookings: 0,
         totalVisits: 2,
         uniquePatients: 1,
+        assignedPatients: 0,
         totalRevenue: 0,
       },
     ]);
+    expect(prisma.patient.groupBy).toHaveBeenCalledWith({
+      by: ['assignedDoctorId'],
+      _count: { id: true },
+      where: { deletedAt: null, assignedDoctorId: { not: null } },
+    });
     expect(prisma.booking.groupBy).toHaveBeenCalledWith(
       expect.objectContaining({
         where: {
