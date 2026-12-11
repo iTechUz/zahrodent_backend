@@ -275,11 +275,6 @@ export class BookingsService {
             bookingDate: next.date,
             today: todayInTashkent(),
           });
-          if (next.status === 'cancelled' && !dto.statusReason?.trim()) {
-            throw new BadRequestException(
-              'Bekor qilish sababini kiriting (statusReason)',
-            );
-          }
         }
 
         const dateTimeChanged =
