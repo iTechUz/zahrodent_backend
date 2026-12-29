@@ -68,8 +68,6 @@ jobs:
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
-        with:
-          platforms: arm64
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
@@ -82,12 +80,29 @@ jobs:
           push: true
           no-cache: true
           pull: true
+          provenance: false
+          sbom: false
+          build-args: |
+            TARGETPLATFORM=linux/arm64
           tags: |
             ${{ env.IMAGE }}
             ${{ env.IMAGE_NAME }}:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
 
+      - name: Verify Docker Hub architecture
+        run: |
+          docker buildx imagetools inspect "$IMAGE"
+
+          ARCH=$(docker buildx imagetools inspect "$IMAGE" \
+            --format '{{json .Manifest}}')
+
+          echo "$ARCH"
+
+          if ! docker buildx imagetools inspect "$IMAGE" \
+            --raw | grep -q '"architecture":"arm64"'; then
+            echo "::error::Docker Hub image ARM64 emas!"
+            exit 1
+          fi
+          
       # Docker Hub'dan ARM64 image'ni Trivy bilan tekshirish
       - name: Trivy scan
         run: |
@@ -233,19 +248,22 @@ jobs:
       # Yangi image serverga yuklanadi
       - name: Docker pull
         run: |
-          ssh server "docker pull '$IMAGE'"
+          ssh server "docker pull --platform linux/arm64 '$IMAGE'"
 
-      # Image arxitekturasini tekshirish
       - name: Verify image architecture
         run: |
           ssh server "
-            ARCH=\$(docker image inspect '$IMAGE' --format '{{.Os}}/{{.Architecture}}')
+            set -e
+
+            ARCH=\$(docker image inspect '$IMAGE' \
+              --format '{{.Os}}/{{.Architecture}}')
+
             echo \"Image architecture: \$ARCH\"
 
-            if [ \"\$ARCH\" != 'linux/arm64' ]; then
+            test \"\$ARCH\" = 'linux/arm64' || {
               echo 'ERROR: Image ARM64 emas!'
               exit 1
-            fi
+            }
           "
 
   migrate:
@@ -286,14 +304,17 @@ jobs:
       # Prisma migrate deploy
       - name: Prisma migrate deploy
         run: |
-          ssh server "docker run --rm \
-            --platform linux/arm64 \
-            --network '$NETWORK' \
-            --env-file '$ENV_FILE' \
-            '$IMAGE' \
-            node_modules/prisma/build/index.js migrate deploy"
+          ssh server "
+            set -eu
 
-      # Database schema verification
+            docker run --rm \
+              --platform linux/arm64 \
+              --network '$NETWORK' \
+              --env-file '$ENV_FILE' \
+              '$IMAGE' \
+              node_modules/prisma/build/index.js migrate deploy
+          "
+          
       - name: Verify database schema
         run: |
           ssh server "docker run --rm \
@@ -314,6 +335,9 @@ jobs:
 
     environment:
       name: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch == 'main' && 'production' || github.event_name == 'workflow_dispatch' && github.ref_name == 'main' && 'production' || 'development' }}
+
+    # environment:
+    #   name: ${{ (github.event_name == 'workflow_run' && github.event.workflow_run.head_branch == 'main') || (github.event_name == 'workflow_dispatch' && github.ref_name == 'main') ? 'production' : 'development' }}
 
     env:
       DEPLOY_ENV: ${{ github.event.workflow_run.head_branch == 'main' && 'production' || github.event.workflow_run.head_branch == 'dev' && 'development' || github.ref_name == 'main' && 'production' || 'development' }}
