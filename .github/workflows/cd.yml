@@ -90,21 +90,17 @@ jobs:
             ${{ env.IMAGE }}
             ${{ env.IMAGE_NAME }}:latest
 
+      # Arxitektura image config'da turadi; `--raw` manifestida bu maydon yo'q.
       - name: Verify Docker Hub architecture
         run: |
-          docker buildx imagetools inspect "$IMAGE"
+          ARCH=$(docker buildx imagetools inspect "$IMAGE" --format '{{.Image.Architecture}}')
+          echo "Docker Hub image architecture: $ARCH"
 
-          ARCH=$(docker buildx imagetools inspect "$IMAGE" \
-            --format '{{json .Manifest}}')
-
-          echo "$ARCH"
-
-          if ! docker buildx imagetools inspect "$IMAGE" \
-            --raw | grep -q '"architecture":"arm64"'; then
-            echo "::error::Docker Hub image ARM64 emas!"
+          if [ "$ARCH" != "arm64" ]; then
+            echo "::error::Docker Hub image ARM64 emas! ($ARCH)"
             exit 1
           fi
-          
+
       # Docker Hub'dan ARM64 image'ni Trivy bilan tekshirish
       - name: Trivy scan
         run: |
