@@ -1,7 +1,7 @@
-
 # syntax=docker/dockerfile:1
 
-# ==================== BASE ====================
+ARG TARGETPLATFORM=linux/arm64
+
 FROM --platform=$TARGETPLATFORM node:20-bookworm-slim AS base
 
 RUN apt-get update && \
@@ -15,11 +15,14 @@ FROM base AS libssl
 RUN mkdir -p /out/var/lib/dpkg/status.d && \
     dpkg -L libssl3 | while read -r f; do \
       if [ -f "$f" ]; then \
-        mkdir -p "/out$(dirname "$f")" && cp -a "$f" "/out$f"; \
+        mkdir -p "/out$(dirname "$f")" && \
+        cp -a "$f" "/out$f"; \
       fi; \
     done && \
-    dpkg -s libssl3 | grep -v '^Status:' > /out/var/lib/dpkg/status.d/libssl3 && \
-    cp /var/lib/dpkg/info/libssl3:*.md5sums /out/var/lib/dpkg/status.d/libssl3.md5sums
+    dpkg -s libssl3 | grep -v '^Status:' \
+      > /out/var/lib/dpkg/status.d/libssl3 && \
+    cp /var/lib/dpkg/info/libssl3:*.md5sums \
+      /out/var/lib/dpkg/status.d/libssl3.md5sums
 
 # ==================== BUILD ====================
 FROM base AS builder
@@ -27,12 +30,15 @@ FROM base AS builder
 WORKDIR /app
 
 COPY package*.json ./
+
 RUN npm ci --no-audit --no-fund
 
 COPY prisma ./prisma/
+
 RUN npm run prisma:generate
 
 COPY . .
+
 RUN npm run build
 
 # ==================== PROD DEPS ====================
@@ -41,6 +47,7 @@ FROM base AS prod-deps
 WORKDIR /app
 
 COPY package*.json ./
+
 RUN npm ci --omit=dev --no-audit --no-fund
 
 # ==================== PRODUCTION ====================
