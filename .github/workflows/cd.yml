@@ -73,8 +73,10 @@ jobs:
         with:
           context: .
           platforms: linux/arm64
-          load: true
-          tags: ${{ env.IMAGE }}
+          push: true
+          tags: |
+            ${{ env.IMAGE }}
+            ${{ env.IMAGE_NAME }}:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -229,16 +231,14 @@ jobs:
       # (#!/usr/bin/env node) emas, CLI'ning JS fayli node'ga beriladi.
       - name: Prisma migrate deploy
         run: |
-          # shellcheck disable=SC2029 # qiymatlar runner'da ochiladi (ataylab)
-          ssh server "docker run --rm --network '$NETWORK' --env-file '$ENV_FILE' '$IMAGE' node_modules/prisma/build/index.js migrate deploy"
-
+          ssh server "docker run --rm --platform linux/arm64 --network '$NETWORK' --env-file '$ENV_FILE' '$IMAGE' node_modules/prisma/build/index.js migrate deploy"
+      
       # "No pending migrations" faqat _prisma_migrations'ga qaraydi. Haqiqiy sxema
       # schema.prisma bilan farq qilsa (exit 2) deploy to'xtaydi.
       - name: Verify database schema
         run: |
-          # shellcheck disable=SC2029 # qiymatlar runner'da ochiladi (ataylab)
-          ssh server "docker run --rm --network '$NETWORK' --env-file '$ENV_FILE' '$IMAGE' node_modules/prisma/build/index.js migrate diff --from-schema-datasource prisma/schema.prisma --to-schema-datamodel prisma/schema.prisma --exit-code --script"
-
+          ssh server "docker run --rm --platform linux/arm64 --network '$NETWORK' --env-file '$ENV_FILE' '$IMAGE' node_modules/prisma/build/index.js migrate diff --from-schema-datasource prisma/schema.prisma --to-schema-datamodel prisma/schema.prisma --exit-code --script"
+  
   deploy:
     name: Deploy
     needs: migrate
