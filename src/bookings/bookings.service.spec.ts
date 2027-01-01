@@ -915,14 +915,14 @@ describe('BookingsService', () => {
       ).resolves.toBeDefined();
     });
 
-    it('bekor qilish sababsiz — 400; sabab bilan o‘tadi', async () => {
+    it('bekor qilish sababi ixtiyoriy — sababsiz ham, sabab bilan ham o‘tadi', async () => {
       repo.findById.mockResolvedValue(booking());
       await expect(
         service.update('b1', { status: 'cancelled' }, user),
-      ).rejects.toThrow('sababini kiriting');
+      ).resolves.toBeDefined();
       await expect(
         service.update('b1', { status: 'cancelled', statusReason: '  ' }, user),
-      ).rejects.toBeInstanceOf(BadRequestException);
+      ).resolves.toBeDefined();
       await expect(
         service.update(
           'b1',

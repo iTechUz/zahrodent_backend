@@ -29,7 +29,6 @@ jobs:
 
     environment:
       name: ${{ (github.event_name == 'workflow_run' && github.event.workflow_run.head_branch == 'main') || (github.event_name == 'workflow_dispatch' && github.ref_name == 'main') && 'production' || 'development' }}
-
     env:
       DEPLOY_ENV: ${{ github.event.workflow_run.head_branch == 'main' && 'production' || github.event.workflow_run.head_branch == 'dev' && 'development' || github.ref_name == 'main' && 'production' || 'development' }}
       SERVER_HOST: ${{ vars.SERVER_HOST }}
